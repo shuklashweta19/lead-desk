@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -238,4 +239,32 @@ test('migration 005 clears duplicate submission_ids on later leads without delet
     { id: secondId, submission_id: null },
   ]);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM notes').get().n, 1);
+});
+
+test('daily digest covers the full IST day even when server timezone is UTC', () => {
+  const script = `
+    import assert from 'node:assert/strict';
+    import { openDb, migrate } from './server/db.js';
+    import { runDigest } from './server/lib/digest.js';
+    import { createMailer } from './server/lib/mailer.js';
+
+    const db = openDb(':memory:');
+    migrate(db);
+    const ins = db.prepare('INSERT INTO leads (name, email, message, created_at) VALUES (?, ?, ?, ?)');
+    ins.run('Prev Day', 'prev@mail.example', 'Hi', '2026-12-20T18:29:59.999Z');     // Dec 20 23:59:59.999 IST
+    ins.run('Early IST', 'early@mail.example', 'Hi', '2026-12-20T19:00:00.000Z');   // Dec 21 00:30:00 IST
+    ins.run('Late IST', 'late@mail.example', 'Hi', '2026-12-21T18:00:00.000Z');     // Dec 21 23:30:00 IST
+    ins.run('Next Day', 'next@mail.example', 'Hi', '2026-12-21T18:30:00.000Z');     // Dec 22 00:00:00 IST
+
+    const result = await runDigest(db, createMailer(db, { delayMs: 0 }), new Date('2026-12-22T03:30:00.000Z'));
+    assert.equal(result.date, '2026-12-21');
+    assert.deepEqual(
+      result.leads.map((l) => l.name),
+      ['Early IST', 'Late IST'],
+    );
+  `;
+  execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+    env: { ...process.env, TZ: 'UTC' },
+    stdio: 'pipe',
+  });
 });

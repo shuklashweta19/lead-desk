@@ -42,3 +42,16 @@
   1. Existing duplicate leads remain in the `leads` table (with `submission_id` cleared to `NULL` on the later rows) for the team to review and clean up manually.
   2. Because the lead is now inserted before calling `mailer.send(...)`, if sending the email fails after the lead is saved, a retry with the same `submission_id` will be treated as a duplicate and will not resend the thank-you email. Reliable email delivery would require a transactional outbox/retry worker.
   3. Callers that omit `submission_id` or send a new UUID per attempt are not deduplicated.
+
+## Problem 1: Late-night leads missing from the next morning's summary
+
+- **How it was found:** Read `server/lib/digest.js` alongside the production notes in `README.md`. Added a regression test in `test/leads.test.js` (`daily digest covers the full IST day even when server timezone is UTC`) that spawns Node with `TZ=UTC` and runs `runDigest` against leads placed around IST day boundaries (`2026-12-20T18:29:59.999Z`, `2026-12-20T19:00:00.000Z`, `2026-12-21T18:00:00.000Z`, `2026-12-21T18:30:00.000Z`). Running `npm.cmd test` failed as expected: `actual: [ 'Late IST' ], expected: [ 'Early IST', 'Late IST' ]`.
+- **Root cause:** `digestWindow()` in `server/lib/digest.js` constructed `end` with an explicit `+05:30` offset (`${ymd}T23:59:59.999+05:30`), but constructed `start` without a timezone offset (`${ymd}T00:00:00`), assuming the host clock is in IST because Lambda runs in `ap-south-1`. AWS Lambda runs in UTC regardless of region, so `start` evaluated to `00:00:00Z` (`05:30:00 IST`), dropping every lead received between `00:00:00` and `05:29:59.999 IST`.
+- **Fix:**
+  - Updated `start` in `server/lib/digest.js` to use an explicit IST offset (`${ymd}T00:00:00.000+05:30`) and updated the comment above it.
+  - Added the `TZ=UTC` regression test in `test/leads.test.js`.
+  - Ran `npm.cmd test` (11/11 passing).
+- **Remaining risk:**
+  1. `POST /api/internal/digest` is not idempotent or locked — if the scheduler retries or fires twice on the same morning, it will send a duplicate summary email.
+  2. Past morning summaries that already went out missed leads from `00:00`–`05:30 IST` and were not resent by this fix.
+  3. Lexicographic range comparison on `leads.created_at` relies on every row storing normalized UTC ISO-8601 strings ending in `Z` (as produced by the column default and `seed.js`).
