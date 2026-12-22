@@ -1,12 +1,21 @@
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
 const SALES_HEAD = 'sales-head@leaddesk.example';
 
-// The daily summary covers "yesterday" in India (IST).
-export function digestWindow(now = new Date()) {
-  const ymd = new Date(now.getTime() - 24 * 60 * 60 * 1000 + IST_OFFSET_MS).toISOString().slice(0, 10);
+export function istDateString(now = new Date()) {
+  return new Date(now.getTime() + IST_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+export function istDayBounds(ymd) {
   // Always use an explicit IST offset so the window does not depend on the host timezone.
   const start = new Date(`${ymd}T00:00:00.000+05:30`);
   const end = new Date(`${ymd}T23:59:59.999+05:30`);
+  return { start, end };
+}
+
+// The daily summary covers "yesterday" in India (IST).
+export function digestWindow(now = new Date()) {
+  const ymd = istDateString(new Date(now.getTime() - 24 * 60 * 60 * 1000));
+  const { start, end } = istDayBounds(ymd);
   return { ymd, start, end };
 }
 

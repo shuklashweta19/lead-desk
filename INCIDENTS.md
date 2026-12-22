@@ -55,3 +55,20 @@
   1. `POST /api/internal/digest` is not idempotent or locked — if the scheduler retries or fires twice on the same morning, it will send a duplicate summary email.
   2. Past morning summaries that already went out missed leads from `00:00`–`05:30 IST` and were not resent by this fix.
   3. Lexicographic range comparison on `leads.created_at` relies on every row storing normalized UTC ISO-8601 strings ending in `Z` (as produced by the column default and `seed.js`).
+
+## Problem 2: Leads today counter sometimes drops back to zero on the live site
+
+- **How it was found:** Read `server/app.js` and `web/src/Dashboard.jsx` alongside the production notes in `README.md`. Added two regression tests in `test/leads.test.js`: `stats leadsToday is shared across app instances and survives restarts` (two `createApp` instances sharing one DB) and `stats leadsToday counts the current IST day and resets at IST midnight`. Running `npm.cmd test` failed both tests with `actual: { leadsToday: 0 }, expected: { leadsToday: 1 }`.
+- **Root cause:**
+  1. `leadsToday` and `counterDay` were stored in process memory inside `createApp()` (`server/app.js`). On AWS Lambda, multiple instances handle requests and idle instances are frozen or shut down, so a request routed to a different or freshly started instance saw `leadsToday = 0`. Locally, a single long-lived Node process masked the issue.
+  2. `GET /api/stats` never checked whether the day had changed, so it could return yesterday's stale count until a new lead arrived.
+  3. The rollover check used `clock().toDateString()`, which depends on the host timezone (UTC on Lambda) instead of IST.
+- **Fix:**
+  - Extracted `istDateString()` and `istDayBounds()` from `server/lib/digest.js` and reused them in `digestWindow()`.
+  - Removed the in-memory `leadsToday` / `counterDay` variables and increment block from `server/app.js`.
+  - Updated `GET /api/stats` in `server/app.js` to count rows in `leads` directly for the current IST day (`created_at >= ? AND created_at <= ?`).
+  - Added the two regression tests in `test/leads.test.js`.
+  - Ran `npm.cmd test` (13/13 passing).
+- **Remaining risk:**
+  1. `leads.created_at` has no index yet, so `GET /api/stats` scans the `leads` table on each dashboard poll (every 10 seconds per open dashboard). At large table sizes, an index on `leads(created_at)` will be worthwhile.
+  2. As with Problem 1, `created_at` range comparisons rely on normalized UTC ISO-8601 strings ending in `Z`.

@@ -268,3 +268,49 @@ test('daily digest covers the full IST day even when server timezone is UTC', ()
     stdio: 'pipe',
   });
 });
+
+test('stats leadsToday is shared across app instances and survives restarts', async () => {
+  const db = openDb(':memory:');
+  migrate(db);
+  const clock = () => new Date();
+  const app1 = createApp({ db, clock });
+  const app2 = createApp({ db, clock });
+  const s1 = await new Promise((resolve) => {
+    const s = app1.listen(0, () => resolve(s));
+  });
+  const s2 = await new Promise((resolve) => {
+    const s = app2.listen(0, () => resolve(s));
+  });
+  try {
+    const createRes = await fetch(`http://127.0.0.1:${s1.address().port}/api/leads`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'A', email: 'a@mail.example', message: 'Hi' }),
+    });
+    assert.equal(createRes.status, 201);
+
+    const statsRes = await fetch(`http://127.0.0.1:${s2.address().port}/api/stats`);
+    assert.equal(statsRes.status, 200);
+    assert.deepEqual(await statsRes.json(), { leadsToday: 1 });
+  } finally {
+    await new Promise((r) => s1.close(r));
+    await new Promise((r) => s2.close(r));
+  }
+});
+
+test('stats leadsToday counts the current IST day and resets at IST midnight', async () => {
+  let now = new Date('2026-12-21T03:00:00.000Z'); // Dec 21 08:30 IST
+  const t = await startTestServer({ clock: () => now });
+  try {
+    const ins = t.db.prepare('INSERT INTO leads (name, email, message, created_at) VALUES (?, ?, ?, ?)');
+    ins.run('Yesterday', 'y@mail.example', 'Hi', '2026-12-20T18:29:59.999Z'); // Dec 20 23:59:59.999 IST
+    ins.run('Today', 't@mail.example', 'Hi', '2026-12-20T18:30:00.000Z');     // Dec 21 00:00:00 IST
+
+    assert.deepEqual((await t.request('/api/stats')).body, { leadsToday: 1 });
+
+    now = new Date('2026-12-21T18:30:00.000Z'); // Dec 22 00:00:00 IST
+    assert.deepEqual((await t.request('/api/stats')).body, { leadsToday: 0 });
+  } finally {
+    await t.close();
+  }
+});
