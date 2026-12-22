@@ -1,4 +1,4 @@
-\# AI chat transcripts
+\## Antigravity transcript
 
 
 
@@ -10,7 +10,7 @@ Antigravity's results. Antigravity investigated and changed the code.
 
 \## Antigravity transcript
 
-Clone https://github.com/devmojito/lead-desk into this folder, keeping its full git history. Read README.md, check that Node is 22.13 or later, then run npm install, npm run seed and npm test.
+~~~~Clone https://github.com/devmojito/lead-desk into this folder, keeping its full git history. Read README.md, check that Node is 22.13 or later, then run npm install, npm run seed and npm test.
 Do not change any code. Show me each command you run and its result, and briefly explain the project structure.
 
 npm install failed because PowerShell execution policy blocks npm.ps1, so I ran npm.cmd install instead. Waiting for it to finish before running seed and tests.
@@ -1396,4 +1396,4 @@ Local DB: reset and seeded with migrations 001–005 applied (0 notes with NULL 
 Migrations 001–003: untouched.
 
   
-Push status: origin is set to https://github.com/shuklashweta19/lead-desk.git, and non-interactive push still reports missing credentials (terminal prompts disabled). Run git push -u origin main in your terminal to sign in and publish all 6 commits.
+Push status: origin is set to https://github.com/shuklashweta19/lead-desk.git, and non-interactive push still reports missing credentials (terminal prompts disabled). Run git push -u origin main in your terminal to sign in and publish all 6 commits.~~~~
