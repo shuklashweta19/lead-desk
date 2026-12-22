@@ -12,3 +12,16 @@
   - Added the regression test `notes created before migration 003 keep their text after migrating` in `test/leads.test.js`.
   - Ran `npm.cmd test` (5/5 passing) and `npm.cmd run migrate` (applied `004_backfill_notes_content.sql`; verified `data/lead-desk.db` now has `total: 399`, `with_body: 399`, `with_content: 399`, `null_content: 0`).
 - **Remaining risk:** Production still needs `npm run migrate` run so `004_backfill_notes_content.sql` backfills existing production notes. While both `body` and `content` remain in the schema, any future script or query that inserts only `body` (bypassing `POST /api/leads/:id/notes`) would create notes with `NULL` `content` until `body` is retired or made obsolete.
+
+## Problem 4: Sales manager can see Accounts team leads
+
+- **How it was found:** Read `server/lib/access.js` and `server/app.js`. Added two regression tests in `test/leads.test.js` (`manager only sees leads from their own team in the list` and `single-lead read and note creation enforce leadScope`) and ran `npm.cmd test`. Both failed as expected: `GET /api/leads` for a sales manager returned `[2, 1]` instead of `[1]`, and `GET /api/leads/:id` for an accounts lead returned `200` instead of `404`.
+- **Root cause:**
+  1. `leadScope()` in `server/lib/access.js` checked `user.role === 'admin' || user.role === 'manager'` and returned `{ where: '1 = 1', params: [] }` for both, ignoring the manager's team.
+  2. `GET /api/leads/:id` and `POST /api/leads/:id/notes` in `server/app.js` fetched the lead by `id` alone without applying `leadScope(req.user)`, allowing out-of-scope reads and note writes by ID.
+- **Fix:**
+  - Updated `leadScope()` in `server/lib/access.js` so `manager` returns `{ where: 'leads.team = ?', params: [user.team] }`.
+  - Applied `leadScope(req.user)` in both `GET /api/leads/:id` and `POST /api/leads/:id/notes` (`WHERE id = ? AND (${scope.where})`), returning `404` when a lead is missing or out of scope.
+  - Added the two regression tests in `test/leads.test.js` (using `try`/`finally` to close the test server on failure).
+  - Ran `npm.cmd test` (7/7 passing).
+- **Remaining risk:** Authentication still relies on the client-supplied `x-user-id` header with no login or session verification, so anyone who can change that header can impersonate an admin or another user. That is outside the scope of this fix and inherent to the app's current design noted in `README.md`.

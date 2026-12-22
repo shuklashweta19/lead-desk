@@ -77,3 +77,81 @@ test('notes created before migration 003 keep their text after migrating', async
     await new Promise((r) => server.close(r));
   }
 });
+
+test('manager only sees leads from their own team in the list', async () => {
+  const t = await startTestServer();
+  try {
+    addUser(t.db, { id: 2, role: 'manager', team: 'sales' });
+    addUser(t.db, { id: 3, role: 'manager', team: 'accounts' });
+
+    const salesLead = await t.request('/api/leads', {
+      method: 'POST',
+      body: { name: 'Sales Lead', email: 's@mail.example', message: 'Hi', team: 'sales' },
+    });
+    const accountsLead = await t.request('/api/leads', {
+      method: 'POST',
+      body: { name: 'Accounts Lead', email: 'a@mail.example', message: 'Hi', team: 'accounts' },
+    });
+
+    const salesRes = await t.request('/api/leads', { userId: 2 });
+    assert.equal(salesRes.status, 200);
+    assert.deepEqual(
+      salesRes.body.map((l) => l.id),
+      [salesLead.body.id],
+    );
+
+    const accountsRes = await t.request('/api/leads', { userId: 3 });
+    assert.equal(accountsRes.status, 200);
+    assert.deepEqual(
+      accountsRes.body.map((l) => l.id),
+      [accountsLead.body.id],
+    );
+  } finally {
+    await t.close();
+  }
+});
+
+test('single-lead read and note creation enforce leadScope', async () => {
+  const t = await startTestServer();
+  try {
+    addUser(t.db, { id: 2, role: 'manager', team: 'sales' });
+    addUser(t.db, { id: 4, role: 'member', team: 'sales' });
+    addUser(t.db, { id: 5, role: 'member', team: 'sales' });
+
+    const accountsLead = await t.request('/api/leads', {
+      method: 'POST',
+      body: { name: 'Accounts Lead', email: 'a@mail.example', message: 'Hi', team: 'accounts' },
+    });
+    const otherMemberLead = await t.request('/api/leads', {
+      method: 'POST',
+      body: { name: 'Owned Lead', email: 'o@mail.example', message: 'Hi', team: 'sales' },
+    });
+    t.db.prepare('UPDATE leads SET owner_id = ? WHERE id = ?').run(5, otherMemberLead.body.id);
+
+    assert.equal((await t.request(`/api/leads/${accountsLead.body.id}`, { userId: 2 })).status, 404);
+    assert.equal(
+      (
+        await t.request(`/api/leads/${accountsLead.body.id}/notes`, {
+          method: 'POST',
+          userId: 2,
+          body: { text: 'Should be blocked' },
+        })
+      ).status,
+      404,
+    );
+    assert.equal((await t.request(`/api/leads/${otherMemberLead.body.id}`, { userId: 4 })).status, 404);
+    assert.equal(
+      (
+        await t.request(`/api/leads/${otherMemberLead.body.id}/notes`, {
+          method: 'POST',
+          userId: 4,
+          body: { text: 'Should be blocked' },
+        })
+      ).status,
+      404,
+    );
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM notes').get().n, 0);
+  } finally {
+    await t.close();
+  }
+});
