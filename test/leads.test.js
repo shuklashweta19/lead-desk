@@ -314,3 +314,58 @@ test('stats leadsToday counts the current IST day and resets at IST midnight', a
     await t.close();
   }
 });
+
+test('GET /api/leads avoids N+1 queries while preserving response shape and access rules', async () => {
+  const t = await startTestServer();
+  try {
+    addUser(t.db, { id: 1, role: 'admin', team: 'sales' });
+    addUser(t.db, { id: 2, role: 'manager', team: 'sales' });
+    addUser(t.db, { id: 3, role: 'manager', team: 'accounts' });
+
+    const insLead = t.db.prepare(
+      'INSERT INTO leads (name, email, message, team, owner_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    );
+    const insNote = t.db.prepare('INSERT INTO notes (lead_id, author_id, body, content) VALUES (?, ?, ?, ?)');
+    for (let i = 0; i < 50; i++) {
+      const team = i % 2 === 0 ? 'sales' : 'accounts';
+      const ownerId = i % 3 === 0 ? null : team === 'sales' ? 2 : 3;
+      const created = new Date(Date.UTC(2026, 11, 1) + i * 60_000).toISOString();
+      const leadId = Number(insLead.run(`Lead ${i}`, `l${i}@mail.example`, 'Hi', team, ownerId, created).lastInsertRowid);
+      for (let n = 0; n < i % 3; n++) {
+        insNote.run(leadId, 1, `Note ${n}`, `Note ${n}`);
+      }
+    }
+
+    let queries = 0;
+    const origPrepare = t.db.prepare.bind(t.db);
+    t.db.prepare = (sql) => {
+      queries += 1;
+      return origPrepare(sql);
+    };
+
+    const adminRes = await t.request('/api/leads', { userId: 1 });
+    assert.equal(adminRes.status, 200);
+    assert.equal(adminRes.body.length, 50);
+    const newest = adminRes.body[0]; // i = 49: accounts, owner 3, 49 % 3 = 1 note
+    assert.equal(newest.name, 'Lead 49');
+    assert.equal(newest.owner_name, 'User 3');
+    assert.equal(newest.notes_count, 1);
+    const unassigned = adminRes.body.find((l) => l.name === 'Lead 48'); // i = 48: sales, owner null, 0 notes
+    assert.equal(unassigned.owner_name, null);
+    assert.equal(unassigned.notes_count, 0);
+    assert.deepEqual(
+      Object.keys(newest).sort(),
+      ['created_at', 'email', 'id', 'message', 'name', 'notes_count', 'owner_id', 'owner_name', 'phone', 'source', 'submission_id', 'team'],
+    );
+    assert.ok(queries <= 2, `Expected at most 2 DB queries for GET /api/leads, got ${queries}`);
+
+    queries = 0;
+    const salesRes = await t.request('/api/leads', { userId: 2 });
+    assert.equal(salesRes.status, 200);
+    assert.equal(salesRes.body.length, 25);
+    assert.ok(salesRes.body.every((l) => l.team === 'sales'));
+    assert.ok(queries <= 2, `Expected at most 2 DB queries for manager GET /api/leads, got ${queries}`);
+  } finally {
+    await t.close();
+  }
+});

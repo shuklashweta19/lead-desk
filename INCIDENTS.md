@@ -72,3 +72,14 @@
 - **Remaining risk:**
   1. `leads.created_at` has no index yet, so `GET /api/stats` scans the `leads` table on each dashboard poll (every 10 seconds per open dashboard). At large table sizes, an index on `leads(created_at)` will be worthwhile.
   2. As with Problem 1, `created_at` range comparisons rely on normalized UTC ISO-8601 strings ending in `Z`.
+
+## Problem 3: Leads list takes several seconds to load with a few hundred leads
+
+- **How it was found:** Read `server/app.js` alongside the production note in `README.md` that every SQLite query is a ~10 ms network round trip. Added `GET /api/leads avoids N+1 queries while preserving response shape and access rules` in `test/leads.test.js` with 50 leads (mix of `sales`/`accounts`, owned/unassigned, and 0–2 notes) wrapping `db.prepare` to count queries. Running `npm.cmd test` failed as expected: `Expected at most 2 DB queries for GET /api/leads, got 85`.
+- **Root cause:** `GET /api/leads` (`server/app.js`) fetched the leads list and then ran up to two extra queries per lead inside `.map()` (one to `users` for `owner_name` when `owner_id` is set, and one `COUNT(*)` to `notes` for `notes_count`). Over a hosted SQLite connection with ~10 ms per query, a few hundred leads triggered hundreds of sequential round trips (~5–8 seconds).
+- **Fix:**
+  - Replaced the N+1 `.map()` queries in `GET /api/leads` (`server/app.js`) with a single SQL query using `LEFT JOIN users ON users.id = leads.owner_id` and `LEFT JOIN (SELECT lead_id, COUNT(*) AS count FROM notes GROUP BY lead_id) AS note_counts ON note_counts.lead_id = leads.id`, wrapped in `COALESCE(note_counts.count, 0)`.
+  - Preserved `leadScope(req.user)`, `ORDER BY leads.created_at DESC`, and the exact JSON response shape.
+  - Added the query-counting regression test in `test/leads.test.js` (also verifying exact keys, `owner_name`, `notes_count`, and manager team filtering).
+  - Ran `npm.cmd test` (14/14 passing; `GET /api/leads` executes at most 2 DB queries: `requireUser` + the single leads query).
+- **Remaining risk:** `GET /api/leads` is still unpaginated, there are no indexes on `leads(created_at)`, `leads(team, created_at)`, or `notes(lead_id)`, and the `GROUP BY lead_id` subquery scans all `notes` even for users scoped to a subset of leads. If the tables grow much larger, adding indexes and pagination will help keep query time low.
