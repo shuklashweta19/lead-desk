@@ -155,3 +155,87 @@ test('single-lead read and note creation enforce leadScope', async () => {
     await t.close();
   }
 });
+
+test('concurrent and repeated submission_id creates one lead and one email', async () => {
+  const t = await startTestServer();
+  try {
+    const payload = {
+      name: 'Double Tap',
+      email: 'tap@mail.example',
+      message: 'Please call me',
+      submission_id: 'sub-abc-123',
+    };
+    const [r1, r2] = await Promise.all([
+      t.request('/api/leads', { method: 'POST', body: payload }),
+      t.request('/api/leads', { method: 'POST', body: payload }),
+    ]);
+    const r3 = await t.request('/api/leads', { method: 'POST', body: payload });
+
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 1);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 1);
+    const onlyId = t.db.prepare('SELECT id FROM leads').get().id;
+    assert.equal(r1.body.id, onlyId);
+    assert.equal(r2.body.id, onlyId);
+    assert.equal(r3.body.id, onlyId);
+    assert.ok([200, 201].includes(r1.status));
+    assert.ok([200, 201].includes(r2.status));
+    assert.equal(r3.status, 200);
+    assert.equal(r3.body.duplicate, true);
+  } finally {
+    await t.close();
+  }
+});
+
+test('leads without submission_id are not deduplicated', async () => {
+  const t = await startTestServer();
+  try {
+    const r1 = await t.request('/api/leads', {
+      method: 'POST',
+      body: { name: 'One', email: 'one@mail.example', message: 'Hi' },
+    });
+    const r2 = await t.request('/api/leads', {
+      method: 'POST',
+      body: { name: 'Two', email: 'two@mail.example', message: 'Hi', submission_id: '   ' },
+    });
+    assert.equal(r1.status, 201);
+    assert.equal(r2.status, 201);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 2);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 2);
+  } finally {
+    await t.close();
+  }
+});
+
+test('migration 005 clears duplicate submission_ids on later leads without deleting leads or notes', () => {
+  const db = openDb(':memory:');
+  db.exec('CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)');
+  for (const file of ['001_init.sql', '002_notes.sql', '003_notes_content.sql', '004_backfill_notes_content.sql']) {
+    db.exec(readFileSync(join(MIGRATIONS_DIR, file), 'utf8'));
+    db.prepare('INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)').run(file, new Date().toISOString());
+  }
+  addUser(db, { id: 1, role: 'admin', team: 'sales' });
+
+  const insertLead = db.prepare(
+    'INSERT INTO leads (name, email, message, submission_id, created_at) VALUES (?, ?, ?, ?, ?)',
+  );
+  const firstId = Number(insertLead.run('First', 'f@mail.example', 'Hi', 'dup-1', '2026-01-01T10:00:00.000Z').lastInsertRowid);
+  const secondId = Number(insertLead.run('Second', 's@mail.example', 'Hi', 'dup-1', '2026-01-01T10:01:00.000Z').lastInsertRowid);
+  db.prepare('INSERT INTO notes (lead_id, author_id, body, content) VALUES (?, ?, ?, ?)').run(
+    secondId,
+    1,
+    'Note on duplicate',
+    'Note on duplicate',
+  );
+
+  migrate(db);
+
+  const rows = db
+    .prepare('SELECT id, submission_id FROM leads ORDER BY id')
+    .all()
+    .map((r) => ({ id: r.id, submission_id: r.submission_id }));
+  assert.deepEqual(rows, [
+    { id: firstId, submission_id: 'dup-1' },
+    { id: secondId, submission_id: null },
+  ]);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM notes').get().n, 1);
+});

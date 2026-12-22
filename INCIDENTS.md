@@ -25,3 +25,20 @@
   - Added the two regression tests in `test/leads.test.js` (using `try`/`finally` to close the test server on failure).
   - Ran `npm.cmd test` (7/7 passing).
 - **Remaining risk:** Authentication still relies on the client-supplied `x-user-id` header with no login or session verification, so anyone who can change that header can impersonate an admin or another user. That is outside the scope of this fix and inherent to the app's current design noted in `README.md`.
+
+## Problem 6: Duplicate thank-you emails and duplicate leads on double-tap/retry
+
+- **How it was found:** Read `server/app.js`, `server/migrations/001_init.sql`, `server/lib/mailer.js`, and `web/src/EnquiryForm.jsx`. Added three tests in `test/leads.test.js`: `concurrent and repeated submission_id creates one lead and one email` (sending two concurrent and one sequential `POST /api/leads` with the same `submission_id`), `leads without submission_id are not deduplicated`, and `migration 005 clears duplicate submission_ids on later leads without deleting leads or notes`. Ran `npm.cmd test`: the duplicate-submit test failed with `actual: 3, expected: 1` leads inserted, and the migration test failed against the initial `005` with `Migration 005_unique_submission_id.sql failed: UNIQUE constraint failed: leads.submission_id`.
+- **Root cause:**
+  1. `leads.submission_id` (`server/migrations/001_init.sql`) had no uniqueness constraint or index, so concurrent requests across multiple Lambda instances or retries all inserted new rows.
+  2. `POST /api/leads` (`server/app.js`) did not deduplicate on `submission_id` and called `await mailer.send(...)` before inserting the lead, guaranteeing duplicate thank-you emails even if insertion were later guarded.
+  3. `web/src/EnquiryForm.jsx` did not disable the Send button or guard `submit` while a request was in flight, allowing mobile users on slow connections to send duplicate requests with the same `submission_id`.
+- **Fix:**
+  - Added `server/migrations/005_unique_submission_id.sql` (not yet applied in production), which first sets `submission_id = NULL` on all but the earliest lead (by `created_at`, then `id`) of each duplicate `submission_id` group without deleting any leads or notes, and then creates the partial unique index `idx_leads_submission_id` on `leads (submission_id) WHERE submission_id IS NOT NULL` (leaving `001`–`004` untouched and still allowing multiple `NULL` values).
+  - Updated `POST /api/leads` in `server/app.js` to normalize blank `submission_id` to `null`, perform an atomic `INSERT ... ON CONFLICT (submission_id) WHERE submission_id IS NOT NULL DO NOTHING` before calling `mailer.send(...)`, and return `200 { id, duplicate: true }` without emailing or incrementing `leadsToday` when `result.changes === 0`.
+  - Updated `web/src/EnquiryForm.jsx` with a `sending` state to ignore repeat submits and disable the Send button while sending.
+  - Reset and reseeded the local `data/lead-desk.db` so it applies the updated `005_unique_submission_id.sql`, ran `npm.cmd test` (10/10 passing), and ran `npm.cmd run build` (built cleanly).
+- **Remaining risk:**
+  1. Existing duplicate leads remain in the `leads` table (with `submission_id` cleared to `NULL` on the later rows) for the team to review and clean up manually.
+  2. Because the lead is now inserted before calling `mailer.send(...)`, if sending the email fails after the lead is saved, a retry with the same `submission_id` will be treated as a duplicate and will not resend the thank-you email. Reliable email delivery would require a transactional outbox/retry worker.
+  3. Callers that omit `submission_id` or send a new UUID per attempt are not deduplicated.
